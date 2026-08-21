@@ -1,0 +1,15 @@
+[package]
+name = "reccy"
+version = "0.1.0"
+edition = "2021"
+description = "ShadowPlay-style rolling screen recorder for POSIX (Linux) systems"
+license = "MIT"
+
+[[bin]]
+name = "reccy"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
