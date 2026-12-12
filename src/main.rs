@@ -45,7 +45,7 @@ fn run() -> i32 {
             2
         }
         Ok(Cmd::StartDaemon { foreground }) => result(daemon::start_background(foreground)),
-        Ok(Cmd::JustRecord) => result(daemon::run_manual()),
+        Ok(Cmd::JustRecord { window }) => result(daemon::run_manual(window)),
         Ok(Cmd::Set(items)) => apply_settings(items),
         Ok(Cmd::Status) => client(
             ipc::Req::Status,

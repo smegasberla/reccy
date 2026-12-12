@@ -24,6 +24,9 @@ pub enum Mode {
     Manual,
 }
 
+/// Screen area to capture: (x, y, width, height).
+pub type Region = (i64, i64, u32, u32);
+
 impl Mode {
     pub fn label(&self) -> &'static str {
         match self {
@@ -59,18 +62,19 @@ impl Recorder {
         mode: Mode,
         backend: Backend,
         log: &std::fs::File,
+        region: Option<Region>,
     ) -> Result<Recorder, String> {
         let mut notes: Vec<String> = Vec::new();
         let (bin, mut args, seg, out_file, enc_display) = match backend {
-            Backend::Gsr => Self::gsr_args(cfg, mode, &mut notes)?,
-            Backend::Wf => Self::wf_args(cfg, mode, &mut notes)?,
+            Backend::Gsr => Self::gsr_args(cfg, mode, region, &mut notes)?,
+            Backend::Wf => Self::wf_args(cfg, mode, region, &mut notes)?,
             Backend::FfmpegX11 => {
                 let dir = reset_tmp_dir()?;
-                Self::ffmpeg_args(cfg, mode, true, dir, &mut notes)?
+                Self::ffmpeg_args(cfg, mode, true, region, dir, &mut notes)?
             }
             Backend::FfmpegPipeWire => {
                 let dir = reset_tmp_dir()?;
-                Self::ffmpeg_args(cfg, mode, false, dir, &mut notes)?
+                Self::ffmpeg_args(cfg, mode, false, region, dir, &mut notes)?
             }
         };
         // Builders prepend the program name for readability; Command::new
@@ -107,6 +111,7 @@ impl Recorder {
     fn gsr_args(
         cfg: &Config,
         mode: Mode,
+        region: Option<Region>,
         notes: &mut Vec<String>,
     ) -> Result<
         (
@@ -119,17 +124,21 @@ impl Recorder {
         String,
     > {
         crate::util::ensure_dir(&cfg.out_dir)?;
+        let source = match region {
+            Some(_) => "region".to_string(),
+            None if mode == Mode::Manual => "portal".to_string(),
+            None => "screen".to_string(),
+        };
         let mut a: Vec<String> = vec![
             "gpu-screen-recorder".into(),
             "-w".into(),
-            if mode == Mode::Manual {
-                "portal".into()
-            } else {
-                "screen".into()
-            },
+            source,
             "-f".into(),
             cfg.fps.to_string(),
         ];
+        if let Some((x, y, w, h)) = region {
+            a.extend(["-region".into(), format!("{w}x{h}+{x}+{y}")]);
+        }
         if cfg.audio {
             a.extend(["-a".into(), "default_output".into()]);
         }
@@ -188,6 +197,7 @@ impl Recorder {
     fn wf_args(
         cfg: &Config,
         mode: Mode,
+        region: Option<Region>,
         notes: &mut Vec<String>,
     ) -> Result<
         (
@@ -236,6 +246,9 @@ impl Recorder {
         if cfg.audio {
             a.push("--audio".into());
         }
+        if let Some((x, y, w, h)) = region {
+            a.extend(["--geometry".into(), format!("{w}x{h}+{x}+{y}")]);
+        }
         let mut f = cfg
             .out_dir
             .join(format!("reccy_{}.{ext}", crate::util::now_stamp()));
@@ -251,6 +264,7 @@ impl Recorder {
         cfg: &Config,
         mode: Mode,
         x11grab: bool,
+        region: Option<Region>,
         tmp_dir: PathBuf,
         notes: &mut Vec<String>,
     ) -> Result<
@@ -285,12 +299,23 @@ impl Recorder {
         // inputs
         if x11grab {
             let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-            let (sw, sh) = match screen_size_x11(&display) {
-                Some(s) => s,
+            let (ox, oy, sw, sh) = match region {
+                Some((x, y, w, h)) => (x, y, w, h),
                 None => {
-                    notes.push("could not probe screen size — assuming 1920x1080".into());
-                    (1920, 1080)
+                    let (sw, sh) = match screen_size_x11(&display) {
+                        Some(s) => s,
+                        None => {
+                            notes.push("could not probe screen size — assuming 1920x1080".into());
+                            (1920, 1080)
+                        }
+                    };
+                    (0, 0, sw, sh)
                 }
+            };
+            let input = if region.is_some() {
+                format!("{display}+{ox},{oy}")
+            } else {
+                display
             };
             a.extend([
                 "-f".into(),
@@ -300,7 +325,7 @@ impl Recorder {
                 "-video_size".into(),
                 format!("{sw}x{sh}"),
                 "-i".into(),
-                display,
+                input,
             ]);
         } else {
             a.extend([

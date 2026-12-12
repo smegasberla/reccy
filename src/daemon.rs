@@ -2,13 +2,13 @@
 //!
 //! Two frontends share this module:
 //!   * `start_background()`  — `reccy`           (instant-replay daemon)
-//!   * `run_manual()`        — `reccy --just-record` (foreground portal recording)
+//!   * `run_manual()`        — `reccy --just-record` (foreground manual recording)
 
 use crate::config::{self, Config};
 use crate::ipc::{self, Reply, Req};
 use crate::keys::{spawn_listener, KeyAction};
 use crate::probe::{detect_backend, screen_size_x11, Backend};
-use crate::recorder::{Mode, Recorder, SaveOutcome};
+use crate::recorder::{Mode, Recorder, Region, SaveOutcome};
 use crate::util::{combo_to_string, display_path, fmt_duration, parse_combo};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -306,7 +306,7 @@ impl Core {
             Ok(b) => {
                 self.backend = Some(b);
                 self.res_display = compute_res_display(&self.cfg, self.backend);
-                match Recorder::start(&self.cfg, Mode::Replay, b, &self.log) {
+                match Recorder::start(&self.cfg, Mode::Replay, b, &self.log, None) {
                     Ok(rec) => {
                         for note in &rec.notes {
                             logln(&mut self.log, &format!("note: {note}"));
@@ -557,7 +557,7 @@ impl Core {
 
 // ---------------------------------------------------------------- manual mode (`--just-record`)
 
-pub fn run_manual() -> Result<(), String> {
+pub fn run_manual(window: bool) -> Result<(), String> {
     install_signals();
 
     let cfg = config::load();
@@ -568,7 +568,25 @@ pub fn run_manual() -> Result<(), String> {
     config::ensure_dir(&cfg.out_dir)?;
     let log = open_log()?;
 
-    let mut rec = Recorder::start(&cfg, Mode::Manual, backend, &log)
+    let picked = if window {
+        match pick_window()? {
+            Some((label, region)) => {
+                eprintln!("reccy: selected window `{label}`");
+                Some((label, region))
+            }
+            None => {
+                eprintln!(
+                    "reccy: warning: no window picker available (install hyprctl or run on X11) — using the portal dialog"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let region = picked.as_ref().map(|(_, r)| *r);
+
+    let mut rec = Recorder::start(&cfg, Mode::Manual, backend, &log, region)
         .map_err(|e| format!("cannot start recording: {e}"))?;
 
     // publish our pid so `reccy --stop` can find this session
@@ -597,9 +615,10 @@ pub fn run_manual() -> Result<(), String> {
     println!("──────────────────────────────");
     println!(
         "Engine:       {}",
-        match backend {
-            Backend::Gsr => "gpu-screen-recorder (portal picker opening…)".to_string(),
-            other => other.display().to_string(),
+        match (backend, region.is_some()) {
+            (Backend::Gsr, true) => "gpu-screen-recorder (window region, fixed position)".to_string(),
+            (Backend::Gsr, false) => "gpu-screen-recorder (portal picker opening…)".to_string(),
+            (other, _) => other.display().to_string(),
         }
     );
     println!("FPS:          {}", cfg.fps);
@@ -609,9 +628,16 @@ pub fn run_manual() -> Result<(), String> {
         if cfg.audio { "Enabled" } else { "Disabled" }
     );
     println!("Format:       {}", cfg.format.to_uppercase());
+    if let Some((label, (x, y, w, h))) = &picked {
+        println!("Window:       {label} [{w}x{h}+{x}+{y}]");
+    }
     println!("Hotkeys:      {stop_key} stop · {pause_key} pause/resume · Ctrl+C stop");
     println!("──────────────────────────────");
-    println!("Choose a monitor/window in the dialog to begin…");
+    if region.is_some() {
+        println!("Recording now — keep the window in place until you stop.");
+    } else {
+        println!("Choose a monitor/window in the dialog to begin…");
+    }
     let _ = std::io::stdout().flush();
 
     // live timer
@@ -690,6 +716,123 @@ pub fn run_manual() -> Result<(), String> {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- window picker
+
+/// Parse `hyprctl clients` into (label, region) pairs for visible windows.
+fn hyprland_windows() -> Option<Vec<(String, Region)>> {
+    struct Win {
+        class: String,
+        title: String,
+        at: (i64, i64),
+        size: (u32, u32),
+        mapped: bool,
+        hidden: bool,
+    }
+
+    let out = std::process::Command::new("hyprctl")
+        .arg("clients")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut wins: Vec<Win> = Vec::new();
+    let mut cur: Option<Win> = None;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with("Window ") {
+            if let Some(w) = cur.take() {
+                wins.push(w);
+            }
+            cur = Some(Win {
+                class: String::new(),
+                title: String::new(),
+                at: (0, 0),
+                size: (0, 0),
+                mapped: false,
+                hidden: false,
+            });
+            continue;
+        }
+        let Some(w) = cur.as_mut() else { continue };
+        if let Some(v) = l.strip_prefix("class: ") {
+            w.class = v.to_string();
+        } else if let Some(v) = l.strip_prefix("title: ") {
+            w.title = v.to_string();
+        } else if let Some(v) = l.strip_prefix("at: ") {
+            if let Some((x, y)) = parse_pair(v) {
+                w.at = (x, y);
+            }
+        } else if let Some(v) = l.strip_prefix("size: ") {
+            if let Some((x, y)) = parse_pair(v) {
+                w.size = (x.max(0) as u32, y.max(0) as u32);
+            }
+        } else if let Some(v) = l.strip_prefix("mapped: ") {
+            w.mapped = v.trim() == "1";
+        } else if let Some(v) = l.strip_prefix("hidden: ") {
+            w.hidden = v.trim() == "1";
+        }
+    }
+    if let Some(w) = cur.take() {
+        wins.push(w);
+    }
+
+    let list = wins
+        .into_iter()
+        .filter(|w| w.mapped && !w.hidden && w.size.0 > 0 && w.size.1 > 0)
+        .map(|w| {
+            let label = if w.title.is_empty() {
+                w.class
+            } else {
+                format!("{} — {}", w.class, w.title)
+            };
+            (label, (w.at.0, w.at.1, w.size.0, w.size.1))
+        })
+        .collect();
+    Some(list)
+}
+
+fn parse_pair(v: &str) -> Option<(i64, i64)> {
+    let (a, b) = v.trim().split_once(',')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+fn choose_window(wins: &[(String, Region)]) -> Result<(String, Region), String> {
+    eprintln!("Select a window to record:");
+    for (i, (label, (x, y, w, h))) in wins.iter().enumerate() {
+        eprintln!("  {:>2}) {} [{}x{}+{}+{}]", i + 1, label, w, h, x, y);
+    }
+    eprint!("Window [1-{}] (default 1): ", wins.len());
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("cannot read window selection: {e}"))?;
+    let answer = line.trim();
+    let idx = if answer.is_empty() {
+        0
+    } else {
+        match answer.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= wins.len() => n - 1,
+            _ => return Err(format!("invalid window number `{answer}`")),
+        }
+    };
+    Ok(wins[idx].clone())
+}
+
+/// Ask the compositor for a window to capture. `Ok(None)` means no picker is
+/// available, so the caller falls back to the portal dialog.
+fn pick_window() -> Result<Option<(String, Region)>, String> {
+    if let Some(wins) = hyprland_windows() {
+        if wins.is_empty() {
+            return Err("no visible windows to pick from".into());
+        }
+        return choose_window(&wins).map(Some);
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------- end of daemon

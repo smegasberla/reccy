@@ -26,7 +26,7 @@ pub enum Cmd {
     Help,
     Version,
     StartDaemon { foreground: bool },
-    JustRecord,
+    JustRecord { window: bool },
     Status,
     Save,
     Quit,
@@ -47,6 +47,9 @@ USAGE:
   reccy --just-record         open the system screenshare picker, then record
                               normally until you press the stop key
                               (start/stop/pause keys work in this mode)
+  reccy --just-record --window
+                              same, but pick one window from a list and record
+                              only it
 
 SETTINGS (persisted to ~/.reccy/config.toml):
   --set-fps <fps>             framerate, 30-240                    [default 60]
@@ -81,6 +84,7 @@ EXAMPLES:
   reccy --format mkv --set-res 1440p
   reccy                        # start instant replay in the background
   reccy --just-record          # pick a window/screen via portal, record manually
+  reccy --just-record --window # pick a window only via portal, record manually
 ";
 
 const VALID_ENCODERS: [&str; 6] = ["auto", "nvenc", "qsv", "vaapi", "amf", "x264"];
@@ -192,6 +196,7 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
     let mut settings: Vec<Setting> = Vec::new();
     let mut fg = false;
     let mut just_record = false;
+    let mut window = false;
     let mut action: Option<Cmd> = None;
 
     while let Some(raw) = it.next() {
@@ -206,6 +211,7 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
             "--pause" => action = Some(Cmd::Pause),
             "--fg" | "--foreground" => fg = true,
             "--just-record" => just_record = true,
+            "--window" => window = true,
             "--set-fps" | "--fps" => {
                 let v = it.value(inline, flag)?;
                 let n: u32 = v
@@ -268,7 +274,7 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
                 "--just-record cannot be combined with other flags on the same invocation",
             ));
         }
-        return Ok(Cmd::JustRecord);
+        return Ok(Cmd::JustRecord { window });
     }
     if let Some(a) = action {
         if !settings.is_empty() {
@@ -359,7 +365,11 @@ mod tests {
         assert!(matches!(parse(&args(["reccy", "--stop"])), Ok(Cmd::Stop)));
         assert!(matches!(
             parse(&args(["reccy", "--just-record"])),
-            Ok(Cmd::JustRecord)
+            Ok(Cmd::JustRecord { window: false })
+        ));
+        assert!(matches!(
+            parse(&args(["reccy", "--just-record", "--window"])),
+            Ok(Cmd::JustRecord { window: true })
         ));
         assert!(parse(&args(["reccy", "--status", "--set-fps", "60"])).is_err());
         assert!(parse(&args(["reccy", "--wat"])).is_err());

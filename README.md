@@ -22,6 +22,7 @@ no pre-planning, no missed moments. It also does classic manual recording
 
 - 🎞️ **Instant Replay** — continuous rolling buffer from 10 s to 24 h, saved on hotkey
 - 🖥️ **Manual mode** (`--just-record`) — pick monitor/window via the system portal dialog, record until you stop
+- 🪟 **Window-only mode** (`--just-record --window`) — choose one window from a list and record just that area
 - ⌨️ **Global hotkeys** — read directly from evdev, work in any app/game/compositor
 - 🎛️ **Configurable everything** — fps (30–240), resolution (144 p → 4 K), audio on/off, encoder, container
 - 🔌 **Multi-engine** — automatically picks the best backend for your session:
@@ -92,6 +93,15 @@ reccy --just-record
 # → recording starts; stop with Ctrl+Shift+F10, pause with Ctrl+Shift+F11
 ```
 
+Record only one window (you pick it from a numbered list):
+
+```bash
+reccy --just-record --window
+# → visible windows are listed with their class/title
+# → pick one; only that window's area is captured
+# → stop with Ctrl+Shift+F10 (the window must stay in place)
+```
+
 ## CLI reference
 
 | Command | Description |
@@ -103,6 +113,7 @@ reccy --just-record
 | `reccy --quit` | gracefully stop the background daemon |
 | `reccy --stop` | stop whatever is running: a manual recording and/or the daemon |
 | `reccy --just-record` | manual recording via the system share dialog² |
+| `reccy --just-record --window` | pick one window from a list and record only its area⁵ |
 | `reccy --set-fps <30–240>` | recording framerate *(default 60)* |
 | `reccy --set-out-dir <dir>` | where clips are written *(default `~/Videos/Reccy`)* |
 | `reccy --record-audio true\|false` | capture system audio *(default true)* |
@@ -130,6 +141,9 @@ If the daemon is already running, setters apply live via its control socket.
 ³ The buffer is ignored by `--just-record`.
 ⁴ In manual mode recording starts automatically after you pick a source, so the
 start key is currently reserved (it exists in config for future use).
+⁵ `--window` lists windows via `hyprctl` (Hyprland); elsewhere it falls back to
+  the portal dialog. Capture uses the window's geometry at start, so keep the
+  window in place while recording.
 
 ## Hotkey combos
 
@@ -182,6 +196,9 @@ Stop daemon:  reccy --quit
 - **Wayland + GSR**: reccy drives `gpu-screen-recorder -r <buffer>`, which keeps
   the replay buffer in GPU/RAM; saving = `SIGUSR1`. Manual mode uses
   `-w portal`, which pops the xdg-desktop-portal screenshare dialog.
+  `--just-record --window` instead lists the compositor's windows
+  (`hyprctl clients`) and records the chosen window's geometry with
+  `-w region -region WxH+X+Y`.
 - **X11 + ffmpeg**: reccy implements the rolling buffer itself — ffmpeg writes
   1–10 s matroska segments to a tmpfs scratch dir; saving concat-remuxes the
   window (`-c copy`, so it's near-instant and lossless) into your chosen
@@ -225,6 +242,8 @@ driver isn't loaded; reccy warns and falls back to x264, or pick
 ## Limitations / roadmap
 
 - Instant-replay clips are trimmed at segment granularity (≤10 s slack at the tail/head)
+- `--window` captures the window's position at start: moving or resizing it mid-recording
+  shifts what you get until you stop
 - No per-application audio capture yet (system output only)
 - No microphone mixing yet
 - ffmpeg/pipewire backend is experimental; prefer gpu-screen-recorder on Wayland
